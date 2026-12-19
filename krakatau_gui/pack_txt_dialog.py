@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable
@@ -25,6 +24,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import runner
+from .java_zip import JavaZipFile, sanitize_display_label
 
 MODE_DIS = "Disassemble"
 MODE_DIS_RT = "Disassemble Roundtrip"
@@ -88,7 +88,7 @@ def _read_entry_bytes(entry: PackEntry) -> bytes:
     if entry.override_bytes is not None:
         return entry.override_bytes
     if entry.jar_path is not None and entry.entry_name is not None:
-        with zipfile.ZipFile(entry.jar_path, "r") as zf:
+        with JavaZipFile(entry.jar_path) as zf:
             return zf.read(entry.entry_name)
     if entry.file_path is not None:
         return entry.file_path.read_bytes()
@@ -412,7 +412,7 @@ class PackTxtDialog(QDialog):
         self._table.setColumnWidth(1, 185)
 
         for row, entry in enumerate(entries):
-            item = QTableWidgetItem(entry.rel_path)
+            item = QTableWidgetItem(sanitize_display_label(entry.rel_path))
             item.setFlags(
                 Qt.ItemFlag.ItemIsEnabled
                 | Qt.ItemFlag.ItemIsSelectable

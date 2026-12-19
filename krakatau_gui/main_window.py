@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import config
+from .java_zip import CLASS_MAGIC, JavaZipError, JavaZipFile, sanitize_display_label
 from .pack_txt_dialog import PackEntry, PackTxtDialog, is_binary_asset
 from .setup_dialog import SetupDialog
 from .tabs import FileTab
@@ -211,11 +212,11 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            with zipfile.ZipFile(resolved, "r") as zf:
+            with JavaZipFile(resolved) as zf:
                 entries = sorted(
-                    [info.filename for info in zf.infolist() if not info.is_dir()]
+                    [info.name for info in zf.infolist(include_dirs=False, deduplicate=True)]
                 )
-        except (zipfile.BadZipFile, OSError) as exc:
+        except (JavaZipError, OSError) as exc:
             QMessageBox.critical(self, "Open Error", f"Failed to open {resolved.name}: {exc}")
             return
 
@@ -226,18 +227,21 @@ class MainWindow(QMainWindow):
 
         dir_nodes: dict[tuple[str, ...], QTreeWidgetItem] = {(): jar_item}
         for entry in entries:
-            parts = entry.split("/")
+            parts = [p for p in entry.split("/") if p]
+            if not parts:
+                parts = [entry]
             parent_key: tuple[str, ...] = ()
             for folder in parts[:-1]:
                 next_key = parent_key + (folder,)
                 if next_key not in dir_nodes:
-                    node = QTreeWidgetItem([folder])
+                    node = QTreeWidgetItem([sanitize_display_label(folder)])
+                    node.setToolTip(0, folder)
                     node.setData(0, _ROLE_META, {"kind": "dir"})
                     dir_nodes[parent_key].addChild(node)
                     dir_nodes[next_key] = node
                 parent_key = next_key
 
-            leaf = QTreeWidgetItem([parts[-1]])
+            leaf = QTreeWidgetItem([sanitize_display_label(parts[-1])])
             leaf.setToolTip(0, entry)
             leaf.setData(
                 0,
@@ -340,14 +344,19 @@ class MainWindow(QMainWindow):
             data = patches[entry_name]
         else:
             try:
-                with zipfile.ZipFile(jar_path, "r") as zf:
+                with JavaZipFile(jar_path) as zf:
                     data = zf.read(entry_name)
-            except (KeyError, zipfile.BadZipFile, OSError) as exc:
+            except (KeyError, JavaZipError, OSError) as exc:
                 QMessageBox.critical(self, "Read Error", f"Failed to read {entry_name}: {exc}")
                 return
 
-        display = entry_name.rsplit("/", 1)[-1]
-        if entry_name.endswith(".class"):
+        clean_parts = [p for p in entry_name.split("/") if p]
+        display = sanitize_display_label(clean_parts[-1] if clean_parts else entry_name)
+        is_class = (
+            entry_name.rstrip("/").lower().endswith(".class")
+            or data[:4] == CLASS_MAGIC
+        )
+        if is_class:
             self._open_or_focus_tab(
                 tab_id,
                 display,
@@ -356,7 +365,7 @@ class MainWindow(QMainWindow):
                 entry_name=entry_name,
                 class_bytes=data,
             )
-        elif entry_name.endswith(".j"):
+        elif entry_name.rstrip("/").lower().endswith(".j"):
             self._open_or_focus_tab(
                 tab_id,
                 display,
@@ -472,20 +481,20 @@ class MainWindow(QMainWindow):
     def export_jar_to(self, jar_path: Path, dest_path: Path) -> None:
         patches = self._jar_patches.get(jar_path, {})
         try:
-            with zipfile.ZipFile(jar_path, "r") as zin, zipfile.ZipFile(
+            with JavaZipFile(jar_path) as zin, zipfile.ZipFile(
                 dest_path, "w", compression=zipfile.ZIP_DEFLATED
             ) as zout:
-                for info in zin.infolist():
-                    if info.filename in patches:
-                        zout.writestr(info, patches[info.filename])
+                for entry in zin.infolist(include_dirs=False, deduplicate=True):
+                    if entry.name in patches:
+                        zout.writestr(entry.name, patches[entry.name])
                     else:
-                        zout.writestr(info, zin.read(info.filename))
+                        zout.writestr(entry.name, zin.read(entry))
             bar = self.statusBar()
             if bar:
                 bar.showMessage(
                     f"Exported {dest_path.name} ({len(patches)} patched entries)", 5000
                 )
-        except (zipfile.BadZipFile, OSError) as exc:
+        except (JavaZipError, zipfile.BadZipFile, OSError) as exc:
             QMessageBox.critical(self, "Export Error", f"Failed to export JAR: {exc}")
 
     def _collect_pack_entries(self) -> list[PackEntry]:
@@ -496,22 +505,27 @@ class MainWindow(QMainWindow):
             patches = self._jar_patches.get(jar_path, {})
             prefix = f"{jar_path.stem}/" if multi_jar else ""
             try:
-                with zipfile.ZipFile(jar_path, "r") as zf:
-                    for info in sorted(zf.infolist(), key=lambda i: i.filename):
-                        if info.is_dir():
-                            continue
-                        name = info.filename
-                        is_cls = name.lower().endswith(".class")
+                with JavaZipFile(jar_path) as zf:
+                    for info in sorted(
+                        zf.infolist(include_dirs=False, deduplicate=True),
+                        key=lambda i: i.name,
+                    ):
+                        name = info.name
+                        patched = patches.get(name)
+                        if patched is not None:
+                            is_cls = (
+                                info.looks_like_class_name
+                                or patched[:4] == CLASS_MAGIC
+                            )
+                        else:
+                            is_cls = zf.is_class_entry(info)
                         if not is_cls:
                             sample: bytes | None = None
                             if not is_binary_asset(name):
-                                # Still verify unknown extensions aren't binary
-                                patched = patches.get(name)
                                 if patched is not None:
                                     sample = patched[:4096]
                                 else:
-                                    with zf.open(info, "r") as fh:
-                                        sample = fh.read(4096)
+                                    sample = zf.read_header(info, 4096)
                             if is_binary_asset(name, sample):
                                 continue
                         entries.append(
@@ -520,10 +534,10 @@ class MainWindow(QMainWindow):
                                 is_class=is_cls,
                                 jar_path=jar_path,
                                 entry_name=name,
-                                override_bytes=patches.get(name),
+                                override_bytes=patched,
                             )
                         )
-            except (zipfile.BadZipFile, OSError):
+            except (JavaZipError, OSError):
                 continue
 
         if self._standalone_root is not None:
