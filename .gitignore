@@ -1,0 +1,6 @@
+tools/
+.venv/
+.idea/
+__pycache__/
+*.py[cod]
+*-packed.txt
